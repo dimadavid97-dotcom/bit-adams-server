@@ -3,7 +3,7 @@ import cors from "cors";
 import dotenv from "dotenv";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { reviewSignal } from "./signal-guards.js";
+import { reviewSignal, smartMoneyAgent } from "./signal-guards.js";
 
 dotenv.config();
 
@@ -78,7 +78,7 @@ function waitingMarketSnapshot(){
     assets[symbol]={...previous,symbol,name:symbolLabel(symbol),signal:"WAIT",confirmed:false,status:"WAIT",confidence:0,levels:{},
       setupReason:"Paused outside 08:00–22:00 UK to save API credits",trade:open};
   }
-  return {ok:true,version:"8.26 M5 BALANCED FOUR-AGENTS",updatedAt:new Date().toISOString(),cacheSeconds:SCAN_CACHE_MS/1000,
+  return {ok:true,version:"8.27 M5 SMC TP5",updatedAt:new Date().toISOString(),cacheSeconds:SCAN_CACHE_MS/1000,
     marketSession:"PAUSED",assets};
 }
 
@@ -124,6 +124,8 @@ function detectEvent(payload) {
   const raw = clean(payload.event || payload.action || payload.signal || payload.type || payload.side || payload.status || payload.message).toUpperCase();
   if (/BREAK[ -]?EVEN|\bBE\b/.test(raw)) return "BREAK_EVEN";
   if (/STOP[ -]?LOSS|\bSL\b/.test(raw)) return "SL";
+  if (raw.includes("TP5")) return "TP5";
+  if (raw.includes("TP4")) return "TP4";
   if (raw.includes("TP3")) return "TP3";
   if (raw.includes("TP2")) return "TP2";
   if (raw.includes("TP1")) return "TP1";
@@ -135,7 +137,7 @@ function detectEvent(payload) {
 
 function eventTitle(event, symbol) {
   const name = symbolLabel(symbol);
-  return ({ BUY:`🟢 BUY ${name}`, SELL:`🔴 SELL ${name}`, TP1:`✅ TP1 HIT • ${name}`, TP2:`✅ TP2 HIT • ${name}`, TP3:`🏆 TP3 / WIN • ${name}`, WIN:`🏆 WIN • ${name}`, SL:`⛔ STOP LOSS • ${name}`, BREAK_EVEN:`🟡 BREAK-EVEN • ${name}` })[event] || `BIT ADAMS • ${name}`;
+  return ({ BUY:`🟢 BUY ${name}`, SELL:`🔴 SELL ${name}`, TP1:`✅ TP1 HIT • ${name}`, TP2:`✅ TP2 HIT • ${name}`, TP3:`✅ TP3 HIT • ${name}`, TP4:`✅ TP4 HIT • ${name}`, TP5:`🏆 TP5 / WIN • ${name}`, WIN:`🏆 WIN • ${name}`, SL:`⛔ STOP LOSS • ${name}`, BREAK_EVEN:`🟡 BREAK-EVEN • ${name}` })[event] || `BIT ADAMS • ${name}`;
 }
 
 function eventMessage(event, symbol, payload = {}) {
@@ -147,12 +149,14 @@ function eventMessage(event, symbol, payload = {}) {
     lines.push(`SETUP QUALITY: ${Number(payload.qualityScore)}/99 (NOT win probability)`);
   }
   if (payload.agentReview?.approved === true && ["BUY","SELL"].includes(event)) {
-    lines.push(`✅ M5: ${payload.agentReview.votes ?? 2}/${payload.agentReview.totalAgents ?? 2} AGENTS APPROVED (TREND + RISK REQUIRED)`);
+    lines.push(`✅ M5: ${payload.agentReview.votes ?? 2}/${payload.agentReview.totalAgents ?? 5} REVIEWERS APPROVED (TREND + RISK REQUIRED)`);
     lines.push("⏰ Check the chart before entering. Demo first.");
   }
-  const labels = { BUY:"🟢 SIGNAL: BUY", SELL:"🔴 SIGNAL: SELL", TP1:"✅ TAKE PROFIT 1 HIT\nMOVE SL TO ENTRY", TP2:"✅ TAKE PROFIT 2 HIT", TP3:"🏆 TAKE PROFIT 3 HIT\nTRADE WIN", WIN:"🏆 TRADE WIN", SL:"⛔ STOP LOSS HIT", BREAK_EVEN:"🟡 BREAK-EVEN\nTRADE CLOSED AT ENTRY" };
+  if(payload.smartMoney?.sweep?.level) lines.push(`LIQUIDITY SWEEP: ${payload.smartMoney.sweep.level}`);
+  if(payload.smartMoney?.orderBlock) lines.push(`ORDER BLOCK: ${payload.smartMoney.orderBlock.low}–${payload.smartMoney.orderBlock.high}`);
+  const labels = { BUY:"🟢 SIGNAL: BUY", SELL:"🔴 SIGNAL: SELL", TP1:"✅ TAKE PROFIT 1 HIT\nMOVE SL TO ENTRY", TP2:"✅ TAKE PROFIT 2 HIT", TP3:"✅ TAKE PROFIT 3 HIT", TP4:"✅ TAKE PROFIT 4 HIT", TP5:"🏆 TAKE PROFIT 5 HIT\nTRADE WIN", WIN:"🏆 TRADE WIN", SL:"⛔ STOP LOSS HIT", BREAK_EVEN:"🟡 BREAK-EVEN\nTRADE CLOSED AT ENTRY" };
   if (labels[event]) lines.push(labels[event]);
-  for (const [label, value] of [["ENTRY",payload.entry ?? payload.entryPrice],["SL",payload.sl ?? payload.stopLoss],["TP1",payload.tp1],["TP2",payload.tp2],["TP3",payload.tp3],["PRICE",payload.price ?? payload.close]]) if (clean(value)) lines.push(`${label}: ${clean(value)}`);
+  for (const [label, value] of [["ENTRY",payload.entry ?? payload.entryPrice],["SL",payload.sl ?? payload.stopLoss],["TP1",payload.tp1],["TP2",payload.tp2],["TP3",payload.tp3],["TP4",payload.tp4],["TP5",payload.tp5],["PRICE",payload.price ?? payload.close]]) if (clean(value)) lines.push(`${label}: ${clean(value)}`);
   const originalMessage = clean(payload.message);
   if (originalMessage && !lines.some(line => line.includes(originalMessage))) lines.push(originalMessage);
   return lines.join("\n");
@@ -289,18 +293,38 @@ function aggregateTo15m(candles5m) {
     .map(({datetime,open,high,low,close}) => ({datetime,open,high,low,close}));
 }
 
-function levels(symbol, direction, price, a) {
-  // Give trades more room against normal M5 noise; targets remain ATR-based.
+function levels(symbol, direction, price, a, candles5m = []) {
+  // ATR keeps levels volatility-scaled. Nearby opposing swing liquidity can
+  // refine a target, while five ordered targets leave the final exit explicit.
   const digits = 2;
   const unit = Math.max(a, price * (symbol === "BTCUSD" ? 0.002 : 0.0008));
-  const buy = direction === "BUY";
+  const buy = direction === "BUY", sign = buy ? 1 : -1;
   const stopDistance = 1.8 * unit;
+  const pivots=[];
+  for(let i=2;i<candles5m.length-2;i++){
+    const c=candles5m[i], left=candles5m.slice(i-2,i), right=candles5m.slice(i+1,i+3);
+    const pivot=buy
+      ? c.high>=Math.max(...left.map(x=>x.high),...right.map(x=>x.high))
+      : c.low<=Math.min(...left.map(x=>x.low),...right.map(x=>x.low));
+    const level=buy?c.high:c.low;
+    if(pivot && sign*(level-price)>0.7*unit) pivots.push(level);
+  }
+  const multipliers=[1.8,2.6,3.5,4.4,5.3];
+  let previous=0;
+  const targets=multipliers.map(multiplier=>{
+    const raw=price+sign*multiplier*unit;
+    const nearby=pivots.filter(level=>sign*(level-price)>previous+0.2*unit &&
+      Math.abs(Math.abs(level-price)-multiplier*unit)<=0.4*unit)
+      .sort((x,y)=>Math.abs(x-raw)-Math.abs(y-raw))[0];
+    const target=nearby??raw;
+    previous=Math.abs(target-price);
+    return round(target,digits);
+  });
   return {
     entry:round(price,digits),
-    sl:round(price + (buy ? -stopDistance : stopDistance),digits),
-    tp1:round(price + (buy ? 1.8 : -1.8)*unit,digits),
-    tp2:round(price + (buy ? 2.6 : -2.6)*unit,digits),
-    tp3:round(price + (buy ? 3.5 : -3.5)*unit,digits)
+    sl:round(price-sign*stopDistance,digits),
+    tp1:targets[0],tp2:targets[1],tp3:targets[2],tp4:targets[3],tp5:targets[4],
+    targetBasis:"ATR with nearby swing-liquidity alignment"
   };
 }
 
@@ -384,40 +408,58 @@ async function notifyEvent(event, symbol, payload) {
 }
 
 async function updateTrade(symbol, analysis) {
-  let trade = liveTrades.get(symbol);
-  const price = analysis.price;
-  const high = Number.isFinite(analysis.m5?.high) ? analysis.m5.high : price;
-  const low = Number.isFinite(analysis.m5?.low) ? analysis.m5.low : price;
-  if (!trade && ["BUY","SELL"].includes(analysis.signal) && analysis.confirmed) {
-    const cooldown = Date.now() - (lastSignalAt.get(symbol) || 0);
-    const lossCooldown = Date.now() - (lastLossAt.get(symbol) || 0);
-    if (cooldown >= SIGNAL_COOLDOWN_MS && lossCooldown >= LOSS_COOLDOWN_MS) {
-      trade = { symbol, direction:analysis.signal, timeframe:"M5", setupType:analysis.setupType, confidence:analysis.confidence, qualityScore:analysis.qualityScore, agentReview:analysis.agentReview, status:"OPEN", createdAt:new Date().toISOString(), openedOnCandle:analysis.m5?.datetime || null, ...analysis.levels };
-      liveTrades.set(symbol, trade); saveTradeSnapshot(trade); lastSignalAt.set(symbol, Date.now());
-      await notifyEvent(trade.direction, symbol, trade);
-      // Do not test the just-closed signal candle against levels calculated from its close.
+  let trade=liveTrades.get(symbol);
+  const price=analysis.price;
+  const high=Number.isFinite(analysis.m5?.high)?analysis.m5.high:price;
+  const low=Number.isFinite(analysis.m5?.low)?analysis.m5.low:price;
+  if(!trade && ["BUY","SELL"].includes(analysis.signal) && analysis.confirmed) {
+    const cooldown=Date.now()-(lastSignalAt.get(symbol)||0);
+    const lossCooldown=Date.now()-(lastLossAt.get(symbol)||0);
+    if(cooldown>=SIGNAL_COOLDOWN_MS&&lossCooldown>=LOSS_COOLDOWN_MS) {
+      trade={symbol,direction:analysis.signal,timeframe:"M5",setupType:analysis.setupType,
+        confidence:analysis.confidence,qualityScore:analysis.qualityScore,
+        agentReview:analysis.agentReview,smartMoney:analysis.smartMoney,status:"OPEN",
+        createdAt:new Date().toISOString(),openedOnCandle:analysis.m5?.datetime||null,
+        lastTargetIndex:0,...analysis.levels};
+      liveTrades.set(symbol,trade);saveTradeSnapshot(trade);lastSignalAt.set(symbol,Date.now());
+      await notifyEvent(trade.direction,symbol,trade);
       return trade;
     }
   }
-  if (!trade) return null;
-  if (trade.openedOnCandle && analysis.m5?.datetime === trade.openedOnCandle) return trade;
-  const buy = trade.direction === "BUY"; const hit = target => buy ? high >= target : low <= target; const stopped = buy ? low <= trade.sl : high >= trade.sl;
-  let event = "";
-  if (["OPEN","TP1","TP2"].includes(trade.status) && stopped) {
-    trade.status = trade.status === "OPEN" ? "LOST" : "BREAK-EVEN";
-    event = trade.status === "LOST" ? "SL" : "BREAK_EVEN";
-  }
-  else if (["OPEN","TP1","TP2"].includes(trade.status) && hit(trade.tp3)) { trade.status="WIN"; event="TP3"; }
-  else if (["OPEN","TP1"].includes(trade.status) && hit(trade.tp2)) { trade.status="TP2"; trade.sl=trade.entry; event="TP2"; }
-  else if (trade.status === "OPEN" && hit(trade.tp1)) { trade.status="TP1"; trade.sl=trade.entry; event="TP1"; }
-  if (event) { saveTradeSnapshot(trade); await notifyEvent(event, symbol, { ...trade, price }); }
-  else saveTradeSnapshot(trade);
-  if (["WIN","LOST","BREAK-EVEN"].includes(trade.status)) {
+  if(!trade)return null;
+  if(trade.openedOnCandle&&analysis.m5?.datetime===trade.openedOnCandle)return trade;
+  const buy=trade.direction==="BUY";
+  const hit=target=>buy?high>=target:low<=target;
+  let reached=Number(trade.lastTargetIndex)||0;
+  if(!reached) reached=({TP1:1,TP2:2,TP3:3,TP4:4}[trade.status]||0);
+  const stop=buy?low<=trade.sl:high>=trade.sl;
+  if(stop) {
+    trade.status=reached===0?"LOST":"BREAK-EVEN";
     trade.closedAt=new Date().toISOString();
-    if (trade.status === "LOST") lastLossAt.set(symbol, Date.now());
+    if(trade.status==="LOST")lastLossAt.set(symbol,Date.now());
     saveTradeSnapshot(trade);
+    await notifyEvent(trade.status==="LOST"?"SL":"BREAK_EVEN",symbol,{...trade,price});
     liveTrades.delete(symbol);
+    return trade;
   }
+  const targets=[trade.tp1,trade.tp2,trade.tp3,trade.tp4,trade.tp5];
+  let changed=false;
+  for(let i=reached;i<targets.length;i++) {
+    if(!targets[i]||!hit(targets[i]))break;
+    const index=i+1;
+    trade.lastTargetIndex=index;
+    trade.status=index===5?"WIN":`TP${index}`;
+    if(index===1)trade.sl=trade.entry;
+    if(index===5)trade.closedAt=new Date().toISOString();
+    saveTradeSnapshot(trade);
+    await notifyEvent(`TP${index}`,symbol,{...trade,price});
+    changed=true;
+    if(index===5) {
+      liveTrades.delete(symbol);
+      return trade;
+    }
+  }
+  if(!changed)saveTradeSnapshot(trade);
   return trade;
 }
 
@@ -430,6 +472,10 @@ async function analyseAsset(symbol) {
   if (m15Candles.length < 22) throw new Error("Not enough completed M15 candles for confirmation");
   const m15 = analyse(m15Candles);
   const latest = m5Candles.at(-1);
+  const structureDirection=["BUY","SELL"].includes(m5.signal)?m5.signal:
+    (["BUY","SELL"].includes(m15.signal)?m15.signal:null);
+  const smartMoneyContext=structureDirection
+    ? smartMoneyAgent(structureDirection,m5,m5Candles) : null;
   // Entries are triggered on M5 only when the completed M15 trend agrees.
   let signal = m5.signal;
   let setupReason = "";
@@ -487,7 +533,7 @@ async function analyseAsset(symbol) {
   } else if (signal === "WAIT") {
     setupReason = "Waiting for clear M5 trend and momentum";
   }
-  const candidateLevels = signal === "WAIT" ? {} : levels(symbol,signal,m5.price,m5.atr);
+  const candidateLevels = signal === "WAIT" ? {} : levels(symbol,signal,m5.price,m5.atr,m5Candles);
   const agentReview = signal === "WAIT" ? null : reviewSignal(signal,m5,m15,m5Candles,candidateLevels,SIGNAL_MODE);
   if (agentReview && !agentReview.approved) {
     signal = "WAIT";
@@ -510,12 +556,14 @@ async function analyseAsset(symbol) {
   }
   const continuationSetup = (signal === "BUY" && (buyContinuation || buyBreakout) && !(nearTrend && buyPullback)) ||
     (signal === "SELL" && (sellContinuation || sellBreakout) && !(nearTrend && sellPullback));
+  const smartMoney=agentReview?.smartMoney ?? null;
   const setupType = signal === "WAIT" ? "WAIT" :
-    `M5 ${SIGNAL_MODE} ${continuationSetup ? "TREND CONTINUATION" : "PULLBACK"} FOUR-AGENT`;
+    `M5 ${SIGNAL_MODE} ${smartMoney?.approved ? "LIQUIDITY SWEEP + ORDER BLOCK RETEST" : (continuationSetup ? "TREND CONTINUATION" : "PULLBACK")} FIVE-REVIEWER`;
   const result = {
     symbol, name:symbolLabel(symbol), price:m5.price, signal,
     confidence:signal === "WAIT" ? 0 : agentReview.qualityScore,
     qualityScore:agentReview?.qualityScore ?? null, agentReview,
+    smartMoney:agentReview?.smartMoney ?? smartMoneyContext,
     setupType, setupReason, status:signal === "WAIT" ? "WAIT" : "CONFIRMED",
     confirmed:signal !== "WAIT", m5, m15, timeframes:{ M5:m5, M15:m15 },
     chartCandles:m5Candles.slice(-60)
