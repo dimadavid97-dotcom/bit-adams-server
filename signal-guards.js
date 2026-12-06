@@ -156,7 +156,56 @@ export function riskAgent(direction,m5,candles,levels,profile="STRICT") {
     rr2:round(rr2),bodyRatio:round(bodyRatio)};
 }
 
-// Four independent reviewers. In BALANCED mode the Trend and Risk agents
+
+// Smart-money context is inferred from OHLC candles; it does not reveal actual
+// institutional orders. It looks for a recent liquidity sweep, displacement,
+// an opposing-candle order block, then a retest and directional close.
+export function smartMoneyAgent(direction,m5,candles) {
+  if (!["BUY","SELL"].includes(direction) || !m5 || !Array.isArray(candles) || candles.length<24) {
+    return {approved:false,reason:"Not enough candles for structure analysis",sweep:null,orderBlock:null};
+  }
+  const sign=direction==="BUY"?1:-1, n=candles.length, latest=candles[n-1];
+  const pivots=[];
+  for(let i=2;i<n-2;i++){
+    const c=candles[i], left=candles.slice(i-2,i), right=candles.slice(i+1,i+3);
+    if(left.every(x=>c.high>=x.high)&&right.every(x=>c.high>=x.high)) pivots.push({type:"high",price:c.high,index:i});
+    if(left.every(x=>c.low<=x.low)&&right.every(x=>c.low<=x.low)) pivots.push({type:"low",price:c.low,index:i});
+  }
+  const pools=pivots.filter(p=>p.index<n-3 && (direction==="BUY"?p.type==="low"&&p.price<latest.close:p.type==="high"&&p.price>latest.close))
+    .slice(-4).map(p=>({type:p.type,price:p.price}));
+  let setup=null;
+  for(let sweepIndex=n-5;sweepIndex<n-2 && sweepIndex>=8;sweepIndex++){
+    const base=candles.slice(Math.max(0,sweepIndex-12),sweepIndex);
+    const level=direction==="BUY"?Math.min(...base.map(c=>c.low)):Math.max(...base.map(c=>c.high));
+    const sweep=candles[sweepIndex];
+    const swept=direction==="BUY"?sweep.low<level&&sweep.close>level:sweep.high>level&&sweep.close<level;
+    if(!swept)continue;
+    for(let impulseIndex=sweepIndex+1;impulseIndex<n-1&&impulseIndex<=sweepIndex+3;impulseIndex++){
+      const impulse=candles[impulseIndex], range=impulse.high-impulse.low;
+      const body=range>0?Math.abs(impulse.close-impulse.open)/range:0;
+      const displaced=sign*(impulse.close-impulse.open)>0&&range>=m5.atr*0.8&&body>=0.5;
+      if(!displaced)continue;
+      let blockIndex=-1;
+      for(let j=impulseIndex-1;j>=sweepIndex;j--){
+        if(sign*(candles[j].close-candles[j].open)<0){blockIndex=j;break;}
+      }
+      if(blockIndex<0)continue;
+      const block=candles[blockIndex];
+      const bottom=Math.min(block.open,block.close), top=Math.max(block.open,block.close);
+      const retested=latest.low<=top&&latest.high>=bottom;
+      const closedAway=sign*(latest.close-latest.open)>0&&
+        (direction==="BUY"?latest.close>=bottom:latest.close<=top);
+      if(retested&&closedAway)setup={sweepLevel:level,sweepIndex,orderBlock:{low:bottom,high:top},impulseIndex};
+    }
+  }
+  const approved=!!setup;
+  return {approved,reason:approved?"Liquidity sweep, displacement and order-block retest confirmed":
+    "Waiting for liquidity sweep, displacement and order-block retest",
+    sweep:setup?{level:setup.sweepLevel}:null,orderBlock:setup?.orderBlock||null,
+    liquidityPools:pools};
+}
+
+// Five independent reviewers. In BALANCED mode the Trend and Risk agents
 // have veto rights and either Entry or Momentum must confirm (at least 3/4).
 // STRICT mode retains full unanimity. This increases eligible setup types
 // without permitting contradictory M15 trends or risky/unconfirmed entries.
@@ -164,18 +213,19 @@ export function reviewSignal(direction,m5,m15,candles,levels,profile="STRICT") {
   const trend=trendAgent(direction,m5,m15,candles,profile);
   const entry=entryAgent(direction,m5,candles,levels,profile);
   const momentum=momentumAgent(direction,m5,candles);
+  const smartMoney=smartMoneyAgent(direction,m5,candles);
   const risk=riskAgent(direction,m5,candles,levels,profile);
-  const votes=[trend,entry,momentum,risk].filter(agent=>agent.approved).length;
+  const optionalVotes=[entry,momentum,smartMoney].filter(agent=>agent.approved).length;
+  const votes=[trend,entry,momentum,smartMoney,risk].filter(agent=>agent.approved).length;
   const balanced=profile==="BALANCED";
   const approved=trend.approved && risk.approved &&
-    (balanced ? (entry.approved || momentum.approved) :
-      (entry.approved && momentum.approved));
-  const qualityScore=Math.min(99,Math.round(0.4*(m5?.confidence || 0)+
-    0.35*(m15?.confidence || 0)+0.25*Math.min(100,50+trend.adx)));
+    (balanced ? optionalVotes>=1 : optionalVotes===3);
+  const qualityScore=Math.min(99,Math.round(0.35*(m5?.confidence || 0)+
+    0.30*(m15?.confidence || 0)+0.20*Math.min(100,50+trend.adx)+0.15*(smartMoney.approved?100:0)));
   const reason=!trend.approved?"Trend Agent: "+trend.reason :
     !risk.approved?"Risk Agent: "+risk.reason :
-    !approved?"Entry/Momentum Agents: "+entry.reason+"; "+momentum.reason :
-    "M5 "+votes+"/4 agents approved (Trend + Risk mandatory)";
-  return {approved,qualityScore,votes,totalAgents:4,requiredVotes:balanced?3:4,
-    trend,entry,momentum,risk,reason};
+    !approved?"Entry/Momentum/Structure reviewers did not confirm" :
+    "M5 "+votes+"/5 reviewers approved (Trend + Risk mandatory)";
+  return {approved,qualityScore,votes,totalAgents:5,requiredVotes:balanced?3:5,
+    trend,entry,momentum,smartMoney,risk,reason};
 }
