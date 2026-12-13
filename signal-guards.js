@@ -205,10 +205,9 @@ export function smartMoneyAgent(direction,m5,candles) {
     liquidityPools:pools};
 }
 
-// Five independent reviewers. In BALANCED mode the Trend and Risk agents
-// have veto rights and either Entry or Momentum must confirm (at least 3/4).
-// STRICT mode retains full unanimity. This increases eligible setup types
-// without permitting contradictory M15 trends or risky/unconfirmed entries.
+// Five independent reviewers. In BALANCED mode Trend and Risk have veto
+// rights and at least two of Entry, Momentum and Structure must also confirm.
+// STRICT mode retains full unanimity.
 export function reviewSignal(direction,m5,m15,candles,levels,profile="STRICT") {
   const trend=trendAgent(direction,m5,m15,candles,profile);
   const entry=entryAgent(direction,m5,candles,levels,profile);
@@ -219,13 +218,13 @@ export function reviewSignal(direction,m5,m15,candles,levels,profile="STRICT") {
   const votes=[trend,entry,momentum,smartMoney,risk].filter(agent=>agent.approved).length;
   const balanced=profile==="BALANCED";
   const approved=trend.approved && risk.approved &&
-    (balanced ? optionalVotes>=1 : optionalVotes===3);
+    (balanced ? optionalVotes>=2 : optionalVotes===3);
   const qualityScore=Math.min(99,Math.round(0.35*(m5?.confidence || 0)+
     0.30*(m15?.confidence || 0)+0.20*Math.min(100,50+trend.adx)+0.15*(smartMoney.approved?100:0)));
   const reason=!trend.approved?"Trend Agent: "+trend.reason :
     !risk.approved?"Risk Agent: "+risk.reason :
     !approved?"Entry/Momentum/Structure reviewers did not confirm" :
     "M5 "+votes+"/5 reviewers approved (Trend + Risk mandatory)";
-  return {approved,qualityScore,votes,totalAgents:5,requiredVotes:balanced?3:5,
+  return {approved,qualityScore,votes,totalAgents:5,requiredVotes:balanced?4:5,
     trend,entry,momentum,smartMoney,risk,reason};
 }
