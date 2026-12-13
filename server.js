@@ -18,6 +18,7 @@ const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "";
 const SCAN_CACHE_MS = 5 * 60_000; // Cache market data for five minutes to protect the 800-credit daily plan.
 const SIGNAL_COOLDOWN_MS = 10 * 60_000;
 const LOSS_COOLDOWN_MS = 45 * 60_000;
+const MAX_DAILY_ENTRIES = 10;
 const MIN_SIGNAL_SCORE = 70;
 // M5 BALANCED is the default. Set SIGNAL_MODE=STRICT in Render to restore strict entries.
 const SIGNAL_MODE = process.env.SIGNAL_MODE === "STRICT" ? "STRICT" : "BALANCED";
@@ -381,7 +382,12 @@ function dailyLossPause(symbol) {
   if (stopped.filter(trade=>trade.symbol === symbol).length >= 2) return "Daily safety pause: two stopped trades on this asset";
   return "";
 }
+function dailyEntryCount() {
+  const today=londonDate(Date.now());
+  return [...tradeHistory.values()].filter(trade => trade.createdAt && londonDate(trade.createdAt)===today).length;
+}
 function signalPauseReason(symbol) {
+  if (dailyEntryCount() >= MAX_DAILY_ENTRIES) return `Daily safety pause: ${MAX_DAILY_ENTRIES} entries reached`;
   const daily=dailyLossPause(symbol);
   if (daily) return daily;
   const now = Date.now();
@@ -415,7 +421,7 @@ async function updateTrade(symbol, analysis) {
   if(!trade && ["BUY","SELL"].includes(analysis.signal) && analysis.confirmed) {
     const cooldown=Date.now()-(lastSignalAt.get(symbol)||0);
     const lossCooldown=Date.now()-(lastLossAt.get(symbol)||0);
-    if(cooldown>=SIGNAL_COOLDOWN_MS&&lossCooldown>=LOSS_COOLDOWN_MS) {
+    if(cooldown>=SIGNAL_COOLDOWN_MS&&lossCooldown>=LOSS_COOLDOWN_MS&&dailyEntryCount()<MAX_DAILY_ENTRIES) {
       trade={symbol,direction:analysis.signal,timeframe:"M5",setupType:analysis.setupType,
         confidence:analysis.confidence,qualityScore:analysis.qualityScore,
         agentReview:analysis.agentReview,smartMoney:analysis.smartMoney,status:"OPEN",
